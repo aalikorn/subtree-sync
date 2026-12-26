@@ -27,7 +27,8 @@ val SCREEN_ENTITIES: List<String> = listOf(BALANCE, HISTORY, ORDER, PROFILE, OFF
 val ALL_ENTITIES: List<String> = SCREEN_ENTITIES + OTHER
 
 sealed interface Value {
-    data class Num(val v: Long) : Value
+    /** Число с меткой последней транзакции: на экране это «обновлено в …», значения не повторяются. */
+    data class Num(val v: Long, val tag: Long = 0) : Value
     data class Str(val v: String) : Value
     data class Lst(val items: List<String>) : Value
 }
@@ -48,13 +49,13 @@ fun offerText(g: Long): String = filler("offer#$g", OFFER_CHARS)
 
 /** Изменение сущности в источнике. Add и Append не идемпотентны: дубль меняет результат. */
 sealed interface Op {
-    data class Add(val delta: Long) : Op
+    data class Add(val delta: Long, val tag: Long = 0) : Op
     data class SetStr(val v: String) : Op
     data class Append(val item: String) : Op
 }
 
 fun Value.apply(op: Op): Value = when (op) {
-    is Op.Add -> Value.Num((this as Value.Num).v + op.delta)
+    is Op.Add -> Value.Num((this as Value.Num).v + op.delta, op.tag)
     is Op.SetStr -> Value.Str(op.v)
     is Op.Append -> Value.Lst(((this as Value.Lst).items + op.item).takeLast(HISTORY_LIMIT))
 }
@@ -87,7 +88,7 @@ fun diffOf(old: Value, new: Value): Diff {
 
 /** Оценка размера в байтах для JSON-представления. Используется для метрики M4. */
 fun Value.bytes(): Int = when (this) {
-    is Value.Num -> 2 + v.toString().length
+    is Value.Num -> 10 + v.toString().length + tag.toString().length
     is Value.Str -> 2 + v.length
     is Value.Lst -> 2 + items.sumOf { it.length + 3 }
 }

@@ -122,6 +122,7 @@ class ScreenVersionClient : ClientProtocol {
     var q: Long = -1
         private set
     private var awaitingSnapshot = false
+    fun isAwaiting(): Boolean = awaitingSnapshot
 
     override fun hello(): Hello {
         awaitingSnapshot = false // запрос восстановления мог потеряться вместе с соединением
@@ -136,13 +137,16 @@ class ScreenVersionClient : ClientProtocol {
             emptyList()
         }
         is ScreenPatch -> when {
-            shown.isEmpty() || awaitingSnapshot -> emptyList()
+            shown.isEmpty() -> emptyList()
             m.next <= q -> emptyList() // дубль или устаревший патч
             m.base == q -> {
+                // Патч с подходящей базой безопасен и во время ожидания: так приходит досылка истории.
                 m.diffs.forEach { (e, d) -> shown[e] = shown.getValue(e).applyDiff(d) }
                 q = m.next
+                if (m.recovery) awaitingSnapshot = false
                 emptyList()
             }
+            awaitingSnapshot -> emptyList() // запрос восстановления уже отправлен
             else -> { awaitingSnapshot = true; listOf(ResyncScreen(q)) } // пропуск
         }
         else -> error("unexpected $m")
@@ -157,6 +161,7 @@ class SubtreeVersionClient : ClientProtocol {
     private val awaiting = HashSet<String>()
 
     fun version(entity: String): Int? = versions[entity]
+    fun isAwaiting(): Boolean = awaiting.isNotEmpty()
 
     override fun hello(): Hello {
         awaiting.clear() // запросы восстановления могли потеряться вместе с соединением
@@ -174,13 +179,16 @@ class SubtreeVersionClient : ClientProtocol {
         is SubtreePatch -> {
             val v = versions[m.entity]
             when {
-                v == null || m.entity in awaiting -> emptyList()
+                v == null -> emptyList()
                 m.next <= v -> emptyList() // дубль или устаревший патч
                 m.base == v -> {
+                    // Патч с подходящей базой безопасен и во время ожидания: так приходит досылка истории.
                     shown[m.entity] = shown.getValue(m.entity).applyDiff(m.diff)
                     versions[m.entity] = m.next
+                    if (m.recovery) awaiting.remove(m.entity)
                     emptyList()
                 }
+                m.entity in awaiting -> emptyList() // запрос восстановления уже отправлен
                 else -> { awaiting += m.entity; listOf(ResyncSubtree(m.entity, v)) } // пропуск
             }
         }
@@ -219,15 +227,16 @@ interface ScreenView {
  * Серверная часть доставки. [onStep] вызывается после каждого изменения состояния экрана
  * и возвращает сообщения для всех подключённых клиентов; [onRequest] отвечает одному клиенту.
  * История последних патчей позволяет догнать клиента без снимка после короткого разрыва.
+ * Её объём ограничен в байтах ([historyBytes]), чтобы у S3 и S4 был одинаковый бюджет памяти.
  */
-abstract class Delivery(protected val historyLimit: Int) {
+abstract class Delivery(protected val historyBytes: Int) {
     abstract fun onStep(step: ScreenStep, view: ScreenView): List<ToClient>
     abstract fun onRequest(req: ToServer, view: ScreenView): List<ToClient>
     /** Вызывается при перезапуске сервера: история в памяти теряется. */
     abstract fun reset()
 }
 
-class PlainDelivery(historyLimit: Int) : Delivery(historyLimit) {
+class PlainDelivery(historyBytes: Int) : Delivery(historyBytes) {
     override fun onStep(step: ScreenStep, view: ScreenView) =
         step.changes.map { PlainPatch(it.entity, diffOf(it.oldValue, it.newValue)) }
 
@@ -237,13 +246,14 @@ class PlainDelivery(historyLimit: Int) : Delivery(historyLimit) {
     override fun reset() {}
 }
 
-class ScreenVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
+class ScreenVersionDelivery(historyBytes: Int) : Delivery(historyBytes) {
     private val history = ArrayDeque<ScreenPatch>()
+    private var stored = 0
 
     override fun onStep(step: ScreenStep, view: ScreenView): List<ToClient> {
         val p = ScreenPatch(step.qFrom, step.qTo, step.changes.associate { it.entity to diffOf(it.oldValue, it.newValue) })
-        history.addLast(p)
-        while (history.size > historyLimit) history.removeFirst()
+        history.addLast(p); stored += p.bytes()
+        while (stored > historyBytes && history.isNotEmpty()) stored -= history.removeFirst().bytes()
         return listOf(p)
     }
 
@@ -253,7 +263,7 @@ class ScreenVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
             is ResyncScreen -> req.q
             else -> null
         }
-        if (from != null && from == view.q) return emptyList()
+        if (from != null && from == view.q && req is Hello) return emptyList()
         val snapshot = ScreenSnapshot(view.q, HashMap(view.values), recovery = true)
         if (from != null && from < view.q) {
             val start = history.indexOfFirst { it.base == from }
@@ -266,17 +276,19 @@ class ScreenVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
         return listOf(snapshot)
     }
 
-    override fun reset() = history.clear()
+    override fun reset() { history.clear(); stored = 0 }
 }
 
-class SubtreeVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
-    private val history = HashMap<String, ArrayDeque<SubtreePatch>>()
+class SubtreeVersionDelivery(historyBytes: Int) : Delivery(historyBytes) {
+    // Общий для всех поддеревьев буфер последних патчей с тем же бюджетом в байтах, что у S3.
+    private val log = ArrayDeque<SubtreePatch>()
+    private var stored = 0
+    private val history: Map<String, List<SubtreePatch>> get() = log.groupBy { it.entity }
 
     override fun onStep(step: ScreenStep, view: ScreenView): List<ToClient> = step.changes.map {
         val p = SubtreePatch(it.entity, it.oldSeq, it.newSeq, diffOf(it.oldValue, it.newValue))
-        val h = history.getOrPut(it.entity) { ArrayDeque() }
-        h.addLast(p)
-        while (h.size > historyLimit) h.removeFirst()
+        log.addLast(p); stored += p.bytes()
+        while (stored > historyBytes && log.isNotEmpty()) stored -= log.removeFirst().bytes()
         p
     }
 
@@ -287,10 +299,11 @@ class SubtreeVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
             else -> emptyMap()
         }
         val out = ArrayList<ToClient>()
+        val byEntity = history
         for ((e, v) in wanted) {
             val current = view.seqs.getValue(e)
-            if (v != null && v == current) continue
-            val h = history[e]
+            if (v != null && v == current && req is Hello) continue
+            val h = byEntity[e]
             val start = if (v == null || h == null) -1 else h.indexOfFirst { it.base == v }
             val snapshot = SubtreeSnapshot(e, current, view.values.getValue(e), recovery = true)
             val chain = if (v != null && v < current && h != null && start >= 0 && h.last().next == current)
@@ -301,11 +314,11 @@ class SubtreeVersionDelivery(historyLimit: Int) : Delivery(historyLimit) {
         return out
     }
 
-    override fun reset() = history.clear()
+    override fun reset() { log.clear(); stored = 0 }
 }
 
-fun newDelivery(s: Strategy, historyLimit: Int): Delivery = when (s) {
-    Strategy.S1, Strategy.S5 -> PlainDelivery(historyLimit)
-    Strategy.S3 -> ScreenVersionDelivery(historyLimit)
-    Strategy.S4 -> SubtreeVersionDelivery(historyLimit)
+fun newDelivery(s: Strategy, historyBytes: Int): Delivery = when (s) {
+    Strategy.S1, Strategy.S5 -> PlainDelivery(historyBytes)
+    Strategy.S3 -> ScreenVersionDelivery(historyBytes)
+    Strategy.S4 -> SubtreeVersionDelivery(historyBytes)
 }

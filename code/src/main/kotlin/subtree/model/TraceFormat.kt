@@ -22,13 +22,13 @@ object TraceFormat {
     }
 
     fun value(v: Value): String = when (v) {
-        is Value.Num -> "{\"num\":${v.v}}"
+        is Value.Num -> "{\"num\":${v.v},\"tag\":${v.tag}}"
         is Value.Str -> "{\"str\":${str(v.v)}}"
         is Value.Lst -> "{\"list\":[${v.items.joinToString(",") { str(it) }}]}"
     }
 
     fun op(o: Op): String = when (o) {
-        is Op.Add -> "{\"add\":${o.delta}}"
+        is Op.Add -> "{\"add\":${o.delta},\"tag\":${o.tag}}"
         is Op.SetStr -> "{\"set\":${str(o.v)}}"
         is Op.Append -> "{\"append\":${str(o.item)}}"
     }

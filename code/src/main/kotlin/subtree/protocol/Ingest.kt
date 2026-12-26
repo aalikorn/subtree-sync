@@ -16,6 +16,9 @@ interface IngestEnv {
 /** Снимок из хранилища авторитетного состояния. */
 data class StoreSnapshot(val q: Long, val seqs: Map<String, Int>, val values: Map<String, Value>)
 
+/** Если ответ хранилища не пришёл за это время, запрос повторяется. */
+const val FETCH_TIMEOUT_MS = 1_000.0
+
 /**
  * Обработка потока Kafka на сервере интерфейса: из записей об изменениях строится
  * состояние экрана. Каждый вызов возвращает шаги экрана, которые надо доставить клиентам.
@@ -70,7 +73,21 @@ class NaiveIngest(env: IngestEnv) : Ingest(env) {
  * по скачку версии или по сверке с хранилищем и закрывается снимком одной сущности.
  */
 class EntityIngest(env: IngestEnv, private val restoreFromCompacted: Boolean) : Ingest(env) {
-    private val fetching = HashSet<String>()
+    /** Сущности, для которых запрошен снимок, и время запроса. */
+    private val fetching = HashMap<String, Double>()
+
+    private fun fetch(e: String) {
+        if (e in fetching) return
+        fetching[e] = env.now()
+        env.fetchEntity(e)
+    }
+
+    override fun onTick(): List<ScreenStep> {
+        for ((e, since) in fetching.entries.toList()) {
+            if (env.now() - since >= FETCH_TIMEOUT_MS) { fetching[e] = env.now(); env.fetchEntity(e) } // повтор
+        }
+        return emptyList()
+    }
     private val buffer = HashMap<String, java.util.TreeMap<Int, Change>>()
     private val suspect = HashMap<String, Int>()
 
@@ -96,7 +113,7 @@ class EntityIngest(env: IngestEnv, private val restoreFromCompacted: Boolean) : 
                     steps += ScreenStep(screenQ, screenQ, listOf(setEntity(e, c.seq, vals.getValue(e).apply(c.op))))
                 }
                 else -> { // пропуск: запросить снимок сущности
-                    if (fetching.add(e)) env.fetchEntity(e)
+                    fetch(e)
                     break
                 }
             }
@@ -117,7 +134,7 @@ class EntityIngest(env: IngestEnv, private val restoreFromCompacted: Boolean) : 
             val local = sq.getValue(e)
             if (store.seqs.getValue(e) > local && e !in fetching) {
                 // отставание, которое держится две сверки подряд, считается потерей
-                if (suspect[e] == local) { fetching += e; env.fetchEntity(e) } else suspect[e] = local
+                if (suspect[e] == local) fetch(e) else suspect[e] = local
             } else suspect.remove(e)
         }
     }
@@ -139,7 +156,13 @@ class ScreenIngest(env: IngestEnv, private val holdTimeoutMs: Double) : Ingest(e
     private val pending = java.util.TreeMap<Long, HashMap<String, Change>>()
     private var holdSince: Double? = null
     private var fetching = false
+    private var fetchSince = 0.0
     private var suspect: Long? = null
+
+    private fun fetch() {
+        if (fetching) return
+        fetching = true; fetchSince = env.now(); env.fetchScreen()
+    }
 
     override fun onRecord(c: Change): List<ScreenStep> {
         if (c.entity !in vals || c.q == 0L) return emptyList()
@@ -170,8 +193,9 @@ class ScreenIngest(env: IngestEnv, private val holdTimeoutMs: Double) : Ingest(e
     }
 
     override fun onTick(): List<ScreenStep> {
+        if (fetching && env.now() - fetchSince >= FETCH_TIMEOUT_MS) { fetchSince = env.now(); env.fetchScreen() } // повтор
         val since = holdSince ?: return emptyList()
-        if (!fetching && env.now() - since >= holdTimeoutMs) { fetching = true; env.fetchScreen() }
+        if (env.now() - since >= holdTimeoutMs) fetch()
         return emptyList()
     }
 
@@ -192,7 +216,7 @@ class ScreenIngest(env: IngestEnv, private val holdTimeoutMs: Double) : Ingest(e
 
     override fun onReconcile(store: StoreSnapshot) {
         if (store.q > screenQ && !fetching) {
-            if (suspect == screenQ) { fetching = true; env.fetchScreen() } else suspect = screenQ
+            if (suspect == screenQ) fetch() else suspect = screenQ
         } else suspect = null
     }
 

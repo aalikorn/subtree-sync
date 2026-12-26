@@ -53,6 +53,8 @@ data class Scenario(
     val profileShare: Double = 0.0005,
     /** Пропускная способность канала до клиента, кбит/с (слабая мобильная сеть). */
     val linkKbps: Double = 1_000.0,
+    /** Вероятность потери отдельного сообщения внутри соединения (по умолчанию 0: как TCP). */
+    val linkLossProb: Double = 0.0,
     val clients: Int = 3,
     val replLagMs: Double = 3.0,
     val fetchLagMeanMs: Double = 8.0,
@@ -63,7 +65,8 @@ data class Scenario(
     val storeLatencyMs: Double = 15.0,
     val reconcileMs: Double = 500.0,
     val holdTimeoutMs: Double = 300.0,
-    val historyLimit: Int = 200,
+    /** Бюджет истории патчей на сервере, байт (одинаковый для S3 и S4). */
+    val historyBytes: Int = 32_000,
     val reconnectRetryMs: Double = 500.0,
 ) {
     val faultEndMs get() = faultStartMs + faultDurationMs
@@ -86,6 +89,8 @@ data class RunResult(
     val journal: List<Txn>,
     val reports: List<RenderReport>,
     val sent: List<Sent>,
+    /** Записи, принятые Kafka, и потерянные записи: для проверки, что тайминги не зависят от стратегии. */
+    val kafkaLog: List<String>,
 )
 
 /** Дискретно-событийный симулятор цепочки «источник — Kafka — сервер интерфейса — клиенты». */
@@ -97,14 +102,18 @@ class Simulation(private val sc: Scenario) {
     private fun at(t: Double, action: () -> Unit) { queue += Ev(maxOf(t, now), evSeq++, action) }
     private fun after(d: Double, action: () -> Unit) = at(now + d, action)
 
-    // Отдельные потоки случайных чисел: нагрузка одинакова для всех стратегий при одном зерне.
+    // Отдельные потоки случайных чисел. Нагрузка, публикация и тайминги Kafka, а также порядок
+    // опроса партиций не зависят от того, сколько сообщений отправляет стратегия, поэтому
+    // при одном зерне они одинаковы для всех стратегий. У каждого клиента свой поток для канала.
     private val rngLoad = SplittableRandom(sc.seed)
-    private val rngNet = SplittableRandom(sc.seed * 31 + 7)
+    private val rngKafka = SplittableRandom(sc.seed * 31 + 7)
+    private val rngPoll = SplittableRandom(sc.seed * 131 + 11)
     private fun exp(rng: SplittableRandom, mean: Double) = -mean * kotlin.math.ln(1.0 - rng.nextDouble())
 
     private val journal = ArrayList<Txn>()
     private val reports = ArrayList<RenderReport>()
     private val sent = ArrayList<Sent>()
+    private val kafkaLog = ArrayList<String>()
 
     // ---------- Источник: журнал, хранилище и outbox в одной локальной транзакции ----------
     private val storeValues = HashMap<String, Value>().apply { ALL_ENTITIES.forEach { put(it, initialValue(it)) } }
@@ -123,12 +132,12 @@ class Simulation(private val sc: Scenario) {
         g += 1
         val r = rngLoad.nextDouble()
         val ops: List<Pair<String, Op>> = when {
-            r < 0.38 -> { val a = 1 + rngLoad.nextInt(200).toLong(); listOf(BALANCE to Op.Add(-a), HISTORY to Op.Append("pay$g:-$a")) }
-            r < 0.52 -> { val a = 1 + rngLoad.nextInt(500).toLong(); listOf(BALANCE to Op.Add(a), HISTORY to Op.Append("dep$g:+$a")) }
-            r < 0.76 -> listOf(ORDER to Op.SetStr(listOf("PAID", "PACKED", "SHIPPED", "DELIVERED")[rngLoad.nextInt(4)] + "#$g"))
-            r < 0.76 + sc.offersShare -> listOf(OFFERS to Op.Append(offerText(g)))
-            r < 0.76 + sc.offersShare + sc.profileShare -> listOf(PROFILE to Op.SetStr(profileText(g)))
-            else -> listOf(OTHER to Op.Add(1))
+            r < 0.38 -> { val a = 1 + rngLoad.nextInt(200).toLong(); listOf(BALANCE to Op.Add(-a, g), HISTORY to Op.Append("pay$g:-$a")) }
+            r < 0.52 -> { val a = 1 + rngLoad.nextInt(500).toLong(); listOf(BALANCE to Op.Add(a, g), HISTORY to Op.Append("dep$g:+$a")) }
+            r < 0.52 + sc.offersShare -> listOf(OFFERS to Op.Append(offerText(g)))
+            r < 0.52 + sc.offersShare + sc.profileShare -> listOf(PROFILE to Op.SetStr(profileText(g)))
+            r < 0.80 -> listOf(ORDER to Op.SetStr(listOf("PAID", "PACKED", "SHIPPED", "DELIVERED")[rngLoad.nextInt(4)] + "#$g"))
+            else -> listOf(OTHER to Op.Add(1, g))
         }
         val screenParts = ops.count { it.first in SCREEN_ENTITIES }
         val q = if (screenParts > 0) ++storeQ else 0L
@@ -140,7 +149,7 @@ class Simulation(private val sc: Scenario) {
         }
         journal += Txn(g, q, now, changes, changes.associate { it.entity to storeValues.getValue(it.entity) })
         // Ретранслятор outbox публикует записи с небольшой задержкой, строго в порядке outbox.
-        val publishAt = maxOf(lastRelayT, now + 1.0 + exp(rngNet, 1.0))
+        val publishAt = maxOf(lastRelayT, now + 1.0 + exp(rngKafka, 1.0))
         lastRelayT = publishAt
         changes.forEach { c -> at(publishAt) { publish(c) } }
         after(exp(rngLoad, 1000.0 / sc.txPerSec)) { if (now < sc.durationMs) generateTxn() }
@@ -165,13 +174,14 @@ class Simulation(private val sc: Scenario) {
     private fun publish(c: Change) {
         val p = partitions[partitionOf(c.entity)]
         if (p.unreachable) { p.backlog += c; return } // продюсер повторяет отправку после восстановления
-        if (now >= p.lossFrom && now < p.lossUntil) return // F2: подтверждено при acks=1, но потеряно
+        if (now >= p.lossFrom && now < p.lossUntil) { kafkaLog += "lost ${c.entity}#${c.seq}"; return } // F2: подтверждено при acks=1, но потеряно
         // Записи, отправленные в партицию одним пакетом, становятся видны консьюмеру вместе.
         val ready = if (now == p.lastPublishT) p.lastReady
-        else maxOf(p.lastReady, now + sc.replLagMs + exp(rngNet, sc.fetchLagMeanMs))
+        else maxOf(p.lastReady, now + sc.replLagMs + exp(rngKafka, sc.fetchLagMeanMs))
         p.lastReady = ready
         p.lastPublishT = now
         p.log += Rec(c, ready)
+        kafkaLog += "${c.entity}#${c.seq} ready=$ready"
     }
 
     // ---------- Сервер интерфейса ----------
@@ -199,7 +209,7 @@ class Simulation(private val sc: Scenario) {
     }
     private var serverEpoch = 0
     private val ingest: Ingest = newIngest(sc.strategy, env, sc.holdTimeoutMs)
-    private val delivery: Delivery = newDelivery(sc.strategy, sc.historyLimit)
+    private val delivery: Delivery = newDelivery(sc.strategy, sc.historyBytes)
 
     private fun deliverSteps(steps: List<ScreenStep>) {
         if (steps.isEmpty()) return
@@ -210,7 +220,7 @@ class Simulation(private val sc: Scenario) {
 
     private fun poll() {
         if (serverUp && consumerActive) {
-            val order = partitions.indices.shuffled(java.util.Random(rngNet.nextLong()))
+            val order = partitions.indices.shuffled(java.util.Random(rngPoll.nextLong()))
             for (i in order) {
                 val p = partitions[i]
                 if (p.unreachable) continue
@@ -246,12 +256,16 @@ class Simulation(private val sc: Scenario) {
     }
 
     // ---------- Клиенты и связь ----------
+    /** Кадр: сообщения, отправленные клиенту в один момент. Применяется целиком, с одной отрисовкой. */
+    private inner class Frame(val epoch: Int) { val msgs = ArrayList<ToClient>() }
+
     private inner class ClientNode(val id: Int) {
         val proto: ClientProtocol = newClient(sc.strategy)
+        val rng = SplittableRandom(sc.seed * 1_000_003 + 17L * (id + 1))
         var linkEpoch = 0
         var connected = false
         var lastArrival = 0.0
-        var lastSendT = -1.0
+        var openFrame: Frame? = null
         var lastServerArrival = 0.0
         var lastShown: Map<String, Value> = emptyMap()
 
@@ -270,7 +284,7 @@ class Simulation(private val sc: Scenario) {
 
         fun sendToServer(m: ToServer) {
             val epoch = linkEpoch
-            val arrive = maxOf(lastServerArrival, now + sc.linkBaseMs + exp(rngNet, sc.linkJitterMeanMs))
+            val arrive = maxOf(lastServerArrival, now + sc.linkBaseMs + exp(rng, sc.linkJitterMeanMs))
             lastServerArrival = arrive
             at(arrive) {
                 if (connected && epoch == linkEpoch) {
@@ -279,8 +293,8 @@ class Simulation(private val sc: Scenario) {
             }
         }
 
-        fun receive(m: ToClient) {
-            proto.onMessage(m).forEach { sendToServer(it) }
+        fun receive(frame: List<ToClient>) {
+            for (m in frame) proto.onMessage(m).forEach { sendToServer(it) }
             val d = proto.display
             if (d.isNotEmpty() && d != lastShown) {
                 lastShown = HashMap(d)
@@ -294,15 +308,22 @@ class Simulation(private val sc: Scenario) {
         val c = clients[client]
         if (!c.connected) return
         sent += Sent(now, client, m.bytes(), m.recovery)
-        val epoch = c.linkEpoch
-        // Сообщения, отправленные в один момент, уходят одним кадром; время передачи
-        // зависит от размера и пропускной способности канала.
-        val transmit = m.bytes() * 8.0 / sc.linkKbps
-        val arrive = if (now == c.lastSendT) c.lastArrival + transmit
-        else maxOf(c.lastArrival, now + sc.linkBaseMs + exp(rngNet, sc.linkJitterMeanMs)) + transmit
+        val open = c.openFrame
+        val frame = if (open != null && open.epoch == c.linkEpoch) open else Frame(c.linkEpoch).also { fr ->
+            c.openFrame = fr
+            at(now) { closeFrame(c, fr) } // после всех событий этого момента
+        }
+        frame.msgs += m
+    }
+
+    /** Кадр уходит целиком; время передачи зависит от его размера и пропускной способности канала. */
+    private fun closeFrame(c: ClientNode, fr: Frame) {
+        if (c.openFrame === fr) c.openFrame = null
+        val msgs = if (sc.linkLossProb > 0) fr.msgs.filter { c.rng.nextDouble() >= sc.linkLossProb } else fr.msgs
+        val transmit = fr.msgs.sumOf { it.bytes() } * 8.0 / sc.linkKbps
+        val arrive = maxOf(c.lastArrival, now + sc.linkBaseMs + exp(c.rng, sc.linkJitterMeanMs)) + transmit
         c.lastArrival = arrive
-        c.lastSendT = now
-        at(arrive) { if (c.connected && epoch == c.linkEpoch) c.receive(m) }
+        at(arrive) { if (c.connected && fr.epoch == c.linkEpoch && msgs.isNotEmpty()) c.receive(msgs) }
     }
 
     // ---------- Сбои ----------
@@ -343,7 +364,7 @@ class Simulation(private val sc: Scenario) {
     }
 
     private fun retryConnect(c: ClientNode) {
-        if (serverUp) c.connect() else at(now + sc.reconnectRetryMs * (0.8 + 0.4 * rngNet.nextDouble())) { retryConnect(c) }
+        if (serverUp) c.connect() else at(now + sc.reconnectRetryMs * (0.8 + 0.4 * c.rng.nextDouble())) { retryConnect(c) }
     }
 
     fun run(): RunResult {
@@ -359,6 +380,6 @@ class Simulation(private val sc: Scenario) {
             now = ev.t
             ev.action()
         }
-        return RunResult(sc, journal, reports, sent)
+        return RunResult(sc, journal, reports, sent, kafkaLog)
     }
 }

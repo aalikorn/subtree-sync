@@ -39,6 +39,24 @@ class SimTest {
     }
 
     @Test
+    fun `versioned strategies stay safe and converge with message loss inside the connection`() {
+        for (s in listOf(Strategy.S3, Strategy.S4)) for (p in Partitioning.entries) {
+            val m = computeMetrics(Simulation(Scenario(s, Fault.F5, p, 2, durationMs = 40_000.0, linkLossProb = 0.03)).run())
+            assertEquals(0.0, m.m1ViolationShare, "$s $p")
+            assertTrue(!m.m3Censored, "$s $p не сошлась")
+        }
+    }
+
+    @Test
+    fun `kafka timings do not depend on the strategy`() {
+        // Нагрузка и тайминги Kafka берутся из отдельных потоков случайных чисел.
+        val a = Simulation(Scenario(Strategy.S3, Fault.F2, Partitioning.P2, 4, durationMs = 30_000.0)).run()
+        val b = Simulation(Scenario(Strategy.S4, Fault.F2, Partitioning.P2, 4, durationMs = 30_000.0)).run()
+        assertEquals(a.journal, b.journal)
+        assertEquals(a.kafkaLog, b.kafkaLog)
+    }
+
+    @Test
     fun `simulation is deterministic for a seed`() {
         assertEquals(metrics(Strategy.S4, Fault.F5, Partitioning.P2, 3), metrics(Strategy.S4, Fault.F5, Partitioning.P2, 3))
     }

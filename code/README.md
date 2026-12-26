@@ -16,7 +16,7 @@
 ## Запуск
 
 ```bash
-./gradle.sh test          # 17 тестов: инварианты протокола, чекер на подсаженных нарушениях, модель
+./gradle.sh test          # 21 тест: инварианты протокола, чекер на подсаженных нарушениях, модель
 ./gradle.sh installDist   # сборка запускаемого дистрибутива
 RUN="docker run --rm -u $(id -u):$(id -g) -v $PWD:/work -w /work gradle:8.10-jdk21 build/install/subtree-sync-sim/bin/subtree-sync-sim"
 $RUN matrix 30 out/pilot30   # 1 440 прогонов, ~10 с: out/pilot30/summary.md и runs.csv

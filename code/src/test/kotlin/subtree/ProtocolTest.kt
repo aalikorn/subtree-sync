@@ -2,6 +2,7 @@ package subtree
 
 import subtree.model.BALANCE
 import subtree.model.HISTORY
+import subtree.model.OFFERS
 import subtree.model.ORDER
 import subtree.model.Op
 import subtree.model.SCREEN_ENTITIES
@@ -10,18 +11,21 @@ import subtree.model.apply
 import subtree.model.initialValue
 import subtree.protocol.EntityChange
 import subtree.protocol.Hello
-import subtree.protocol.ResyncScreen
 import subtree.protocol.ResyncSubtree
+import subtree.protocol.ScreenPatch
 import subtree.protocol.ScreenStep
 import subtree.protocol.ScreenVersionClient
 import subtree.protocol.ScreenVersionDelivery
 import subtree.protocol.ScreenView
+import subtree.protocol.SubtreePatch
 import subtree.protocol.SubtreeVersionClient
 import subtree.protocol.SubtreeVersionDelivery
 import subtree.protocol.ToClient
+import subtree.protocol.ToServer
 import java.util.SplittableRandom
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -33,17 +37,20 @@ class ProtocolTest {
         override val values = HashMap<String, Value>().apply { SCREEN_ENTITIES.forEach { put(it, initialValue(it)) } }
         override val seqs = HashMap<String, Int>().apply { SCREEN_ENTITIES.forEach { put(it, 0) } }
         override var q = 0L
+        /** История значений каждой сущности по версиям: для проверки безопасности. */
+        val history = HashMap<String, MutableList<Value>>().apply { SCREEN_ENTITIES.forEach { put(it, mutableListOf(initialValue(it))) } }
 
         fun step(rng: SplittableRandom, g: Int): ScreenStep {
-            val ops = when (rng.nextInt(3)) {
-                0 -> listOf(BALANCE to Op.Add(-1L - rng.nextInt(50)), HISTORY to Op.Append("pay$g"))
+            val ops = when (rng.nextInt(4)) {
+                0 -> listOf(BALANCE to Op.Add(-1L - rng.nextInt(50), g.toLong()), HISTORY to Op.Append("pay$g"))
                 1 -> listOf(HISTORY to Op.Append("note$g"))
+                2 -> listOf(OFFERS to Op.Append("offer$g"))
                 else -> listOf(ORDER to Op.SetStr("S#$g"))
             }
             val from = q
             val changes = ops.map { (e, op) ->
                 val old = values.getValue(e); val nv = old.apply(op); val os = seqs.getValue(e)
-                values[e] = nv; seqs[e] = os + 1
+                values[e] = nv; seqs[e] = os + 1; history.getValue(e) += nv
                 EntityChange(e, os, os + 1, old, nv)
             }
             q += 1
@@ -51,7 +58,7 @@ class ProtocolTest {
         }
     }
 
-    /** Перемешивает поток: дубли, пропуски, перестановки соседних сообщений. */
+    /** Искажает поток: пропуски, дубли, перестановки соседних сообщений. */
     private fun perturb(stream: List<ToClient>, rng: SplittableRandom): List<ToClient> {
         val out = ArrayList<ToClient>()
         for (m in stream) {
@@ -65,51 +72,81 @@ class ProtocolTest {
         return out
     }
 
+    /** Отвечает на запросы восстановления, пока клиент их отправляет. Приветствие не используется. */
+    private fun answer(requests: List<ToServer>, onRequest: (ToServer) -> List<ToClient>, client: (ToClient) -> List<ToServer>) {
+        var pending = requests
+        var rounds = 0
+        while (pending.isNotEmpty()) {
+            check(rounds++ < 20) { "восстановление не завершается" }
+            pending = pending.flatMap { r -> onRequest(r).flatMap(client) }
+        }
+    }
+
     @Test
-    fun `S4 never moves a subtree version backwards and converges after resync`() {
-        repeat(200) { seed ->
+    fun `S4 stays safe and monotonic on a perturbed stream and never gets stuck`() {
+        repeat(300) { seed ->
             val rng = SplittableRandom(seed.toLong())
             val truth = Truth()
-            val delivery = SubtreeVersionDelivery(historyLimit = 50)
+            val delivery = SubtreeVersionDelivery(historyBytes = 3_000)
             val client = SubtreeVersionClient()
             delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
-            val stream = (1..60).flatMap { delivery.onStep(truth.step(rng, it), truth) }
             val maxSeen = HashMap<String, Int>()
-            val requests = ArrayList<subtree.protocol.ToServer>()
-            for (m in perturb(stream, rng)) {
-                requests += client.onMessage(m)
-                for (e in SCREEN_ENTITIES) {
-                    val v = client.version(e) ?: continue
-                    assertTrue(v >= (maxSeen[e] ?: 0), "версия $e откатилась")
-                    maxSeen[e] = v
+            for (i in 1..60) {
+                val msgs = delivery.onStep(truth.step(rng, i), truth)
+                for (m in perturb(msgs, rng)) {
+                    // Запросы восстановления обслуживаются сразу, как в живом соединении.
+                    answer(client.onMessage(m), { delivery.onRequest(it, truth) }, { client.onMessage(it) })
+                    for (e in SCREEN_ENTITIES) {
+                        val v = client.version(e)!!
+                        assertTrue(v >= (maxSeen[e] ?: 0), "seed=$seed: версия $e откатилась")
+                        maxSeen[e] = v
+                        assertEquals(truth.history.getValue(e)[v], client.display[e], "seed=$seed: $e не совпадает с историей в версии $v")
+                    }
                 }
             }
-            // Ответы на запросы восстановления и повторное приветствие.
-            requests.filterIsInstance<ResyncSubtree>().forEach { r -> delivery.onRequest(r, truth).forEach { client.onMessage(it) } }
+            assertFalse(client.isAwaiting(), "seed=$seed: клиент завис в ожидании снимка")
+            // Хвостовую потерю внутри соединения клиент заметить не может; её закрывает переподключение.
             delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
-            assertEquals(truth.values, client.display, "seed=$seed: итоговое состояние не совпало с эталоном")
-            SCREEN_ENTITIES.forEach { assertEquals(truth.seqs[it], client.version(it)) }
+            assertEquals(truth.values, client.display, "seed=$seed")
         }
+    }
+
+    @Test
+    fun `S4 resync answered with a history chain does not get stuck`() {
+        val rng = SplittableRandom(3)
+        val truth = Truth()
+        val delivery = SubtreeVersionDelivery(historyBytes = 6_000)
+        val client = SubtreeVersionClient()
+        delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
+        var lostOne = false
+        repeat(40) { i ->
+            for (m in delivery.onStep(truth.step(rng, i), truth)) {
+                if (!lostOne && (m as SubtreePatch).entity == OFFERS) { lostOne = true; continue }
+                answer(client.onMessage(m), { delivery.onRequest(it, truth) }, { client.onMessage(it) })
+            }
+        }
+        assertTrue(lostOne)
+        assertFalse(client.isAwaiting())
+        assertEquals(truth.values, client.display)
     }
 
     @Test
     fun `S4 resync touches only the damaged subtree`() {
         val rng = SplittableRandom(7)
         val truth = Truth()
-        val delivery = SubtreeVersionDelivery(historyLimit = 0) // без истории: только снимки
+        val delivery = SubtreeVersionDelivery(historyBytes = 0) // без истории: только снимки
         val client = SubtreeVersionClient()
         delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
         var dropped = false
         repeat(30) { i ->
             for (m in delivery.onStep(truth.step(rng, i), truth)) {
-                val p = m as subtree.protocol.SubtreePatch
+                val p = m as SubtreePatch
                 if (!dropped && p.entity == HISTORY) { dropped = true; continue } // теряем один патч истории
-                val reqs = client.onMessage(m)
-                reqs.forEach { r ->
+                client.onMessage(m).forEach { r ->
                     assertTrue(r is ResyncSubtree && r.entity == HISTORY, "восстановление затронуло не то поддерево: $r")
-                    val answer = delivery.onRequest(r, truth)
-                    assertTrue(answer.all { it is subtree.protocol.SubtreeSnapshot && it.entity == HISTORY })
-                    answer.forEach { client.onMessage(it) }
+                    val reply = delivery.onRequest(r, truth)
+                    assertTrue(reply.all { it is subtree.protocol.SubtreeSnapshot && it.entity == HISTORY })
+                    reply.forEach { client.onMessage(it) }
                 }
             }
         }
@@ -119,7 +156,7 @@ class ProtocolTest {
     @Test
     fun `S4 applies a duplicated patch only once`() {
         val truth = Truth()
-        val delivery = SubtreeVersionDelivery(10)
+        val delivery = SubtreeVersionDelivery(1_000)
         val client = SubtreeVersionClient()
         delivery.onRequest(Hello(vector = emptyMap()), truth).forEach { client.onMessage(it) }
         val msgs = delivery.onStep(truth.step(SplittableRandom(1), 1), truth)
@@ -129,24 +166,44 @@ class ProtocolTest {
     }
 
     @Test
-    fun `S3 converges and keeps the screen version monotonic`() {
-        repeat(200) { seed ->
+    fun `S3 stays safe and monotonic on a perturbed stream and never gets stuck`() {
+        repeat(300) { seed ->
             val rng = SplittableRandom(1000L + seed)
             val truth = Truth()
-            val delivery = ScreenVersionDelivery(historyLimit = 50)
+            val screens = HashMap<Long, Map<String, Value>>().apply { put(0L, HashMap(truth.values)) }
+            val delivery = ScreenVersionDelivery(historyBytes = 3_000)
             val client = ScreenVersionClient()
             delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
-            val stream = (1..60).flatMap { delivery.onStep(truth.step(rng, it), truth) }
             var maxQ = client.q
-            val requests = ArrayList<subtree.protocol.ToServer>()
-            for (m in perturb(stream, rng)) {
-                requests += client.onMessage(m)
-                assertTrue(client.q >= maxQ); maxQ = client.q
+            for (i in 1..60) {
+                val msgs = delivery.onStep(truth.step(rng, i), truth)
+                screens[truth.q] = HashMap(truth.values)
+                for (m in perturb(msgs, rng)) {
+                    answer(client.onMessage(m), { delivery.onRequest(it, truth) }, { client.onMessage(it) })
+                    assertTrue(client.q >= maxQ, "seed=$seed: версия экрана откатилась"); maxQ = client.q
+                    assertEquals(screens.getValue(client.q), client.display, "seed=$seed: экран не совпадает с состоянием q=${client.q}")
+                }
             }
-            requests.filterIsInstance<ResyncScreen>().forEach { r -> delivery.onRequest(r, truth).forEach { client.onMessage(it) } }
+            assertFalse(client.isAwaiting(), "seed=$seed: клиент завис в ожидании снимка")
             delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
             assertEquals(truth.values, client.display, "seed=$seed")
-            assertEquals(truth.q, client.q)
         }
+    }
+
+    @Test
+    fun `S3 resync answered with a history chain does not get stuck`() {
+        val rng = SplittableRandom(5)
+        val truth = Truth()
+        val delivery = ScreenVersionDelivery(historyBytes = 6_000)
+        val client = ScreenVersionClient()
+        delivery.onRequest(client.hello(), truth).forEach { client.onMessage(it) }
+        repeat(40) { i ->
+            val msgs = delivery.onStep(truth.step(rng, i), truth)
+            if (i == 0) return@repeat // теряем первый патч
+            for (m in msgs) answer(client.onMessage(m as ScreenPatch), { delivery.onRequest(it, truth) }, { client.onMessage(it) })
+        }
+        assertFalse(client.isAwaiting())
+        assertEquals(truth.values, client.display)
+        assertEquals(truth.q, client.q)
     }
 }
